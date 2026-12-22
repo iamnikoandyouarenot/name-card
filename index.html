@@ -1177,7 +1177,7 @@
                 <div class="logo-icon">名</div>
                 <div class="logo-text">
                     <h1>名片管理中心</h1>
-                    <p>AI 智慧辨識 · v9</p>
+                    <p>AI 智慧辨識 · v9.1</p>
                 </div>
             </div>
             <div class="header-actions">
@@ -2278,6 +2278,32 @@
         }
 
         // ===== API 呼叫 =====
+        // v9.1：AI 辨識改走 Cloudflare Worker（card-ai），比較快、會自動換備援模型；
+        // 萬一 Worker 沒有成功，再退回原本的 Apps Script 辨識。名片資料的存取仍走 Apps Script。
+        const AI_URL = 'https://card-ai.niko-6c8.workers.dev';
+        async function aiRecognizeImage(base64Content, mimeType) {
+            var workerError = '';
+            var ctl = new AbortController();
+            var timer = setTimeout(function() { ctl.abort(); }, 45000);
+            try {
+                var res = await fetch(AI_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: 'full', image: base64Content, mimeType: mimeType }),
+                    signal: ctl.signal
+                });
+                var data = await res.json();
+                if (data.ok && data.fields) return { success: true, card: data.fields };
+                workerError = data.error || '';
+            } catch (err) {
+                workerError = err.message || String(err);
+            } finally {
+                clearTimeout(timer);
+            }
+            console.warn('AI Worker 未成功，改用 Apps Script：', workerError);
+            return await apiCall('aiRecognize', { base64Image: base64Content, mimeType: mimeType });
+        }
+
         async function apiCall(action, data) {
             var body = Object.assign({ action: action }, data);
             var response = await fetch(API_URL, {
@@ -2723,7 +2749,7 @@
             try {
                 var base64Content = cardFrontImage.split(',')[1];
                 var mimeType = (cardFrontImage.match(/data:(.*?);/) || [])[1] || 'image/jpeg';
-                var result = await apiCall('aiRecognize', { base64Image: base64Content, mimeType: mimeType });
+                var result = await aiRecognizeImage(base64Content, mimeType);
 
                 if (result.success && result.card) {
                     fillFormFromAI(result.card);
