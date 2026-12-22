@@ -1177,7 +1177,7 @@
                 <div class="logo-icon">名</div>
                 <div class="logo-text">
                     <h1>名片管理中心</h1>
-                    <p>AI 智慧辨識 · v9.1</p>
+                    <p>AI 智慧辨識 · v9.2</p>
                 </div>
             </div>
             <div class="header-actions">
@@ -1187,6 +1187,7 @@
                 </div>
                 <button class="btn btn-secondary btn-icon" onclick="openShareModal()" title="分享給同事">📤</button>
                 <button class="btn btn-secondary btn-icon" onclick="syncFromCloud()" title="同步資料">🔄</button>
+                <button class="btn btn-secondary btn-icon" id="logoutBtn" onclick="authLogout()" title="登出">👤</button>
                 <button class="btn btn-primary" onclick="openAddModal()">➕ 新增</button>
             </div>
         </div>
@@ -1476,18 +1477,61 @@
 
         // ===== 初始化 =====
         document.addEventListener('DOMContentLoaded', function() {
-            console.log('App v6 初始化...');
-            initFileInputs();
+            initFileInputs();   // 名片資料等登入後才載入（見 startApp）
+        });
+
+        // ===== 登入（v9.2）：與其他 App 共用同一個 Firebase 登入，權限由後端向 Firebase 規則確認 =====
+        var authState = { user: null, ready: false };
+        function startApp() {
             loadFromLocal();
+            renderCards();
             loadCategories();
             syncFromCloud();
-        });
+        }
+        function showGate(msg, btnText) {
+            document.getElementById('gateMsg').textContent = msg;
+            var btn = document.getElementById('gateBtn');
+            btn.style.display = btnText ? '' : 'none';
+            btn.textContent = btnText || '';
+            document.getElementById('loginGate').style.display = 'flex';
+        }
+        function hideGate() { document.getElementById('loginGate').style.display = 'none'; }
+        // 登出或沒有權限時，把這台裝置上暫存的名片也清掉
+        function clearLocalCards() {
+            cards = [];
+            try { localStorage.removeItem('businessCards_v6'); } catch (e) {}
+            renderCards();
+        }
+        function onAuthUser(user) {
+            var changed = (authState.user && authState.user.uid) !== (user && user.uid) || !authState.ready;
+            authState = { user: user, ready: true };
+            if (!user) {
+                clearLocalCards();
+                showGate('內部使用，請用公司 Google 帳號登入。登入一次，所有 App 都會自動登入。', '用 Google 帳號登入');
+                return;
+            }
+            document.getElementById('logoutBtn').title = '登出 ' + (user.email || '');
+            if (changed) { hideGate(); startApp(); }
+        }
+        function authLogin() {
+            if (window.fbAuth) window.fbAuth.login().then(function(res) {
+                // 用同一個帳號重新登入時 Firebase 不會再通知一次，這裡補上
+                if (res && res.user && document.getElementById('loginGate').style.display !== 'none') {
+                    authState.ready = false;
+                    onAuthUser(res.user);
+                }
+            }).catch(function(e) {
+                if (e.code !== 'auth/popup-closed-by-user' && e.code !== 'auth/cancelled-popup-request') showGate('登入失敗：' + (e.message || e.code), '再試一次');
+            });
+        }
+        function authLogout() {
+            if (window.fbAuth && confirm('要登出' + (authState.user ? ' ' + authState.user.email : '') + '嗎？其他 App 也會一起登出。')) window.fbAuth.logout();
+        }
 
         // ===== 載入分類 =====
         async function loadCategories() {
             try {
-                var response = await fetch(API_URL + '?type=categories');
-                var result = await response.json();
+                var result = await apiCall('categories', {});
                 if (result.success && result.categories) {
                     categories = result.categories;
                     localStorage.setItem('categories_v6', JSON.stringify(categories));
@@ -1686,7 +1730,7 @@
             if (navigator.share) {
                 navigator.share({
                     title: '名片管理中心',
-                    text: '一起用這個名片管理工具，掃 QR code 或開連結就能用：',
+                    text: '一起用這個名片管理工具，開啟連結後用 Google 帳號登入（需先由管理者開通）：',
                     url: url
                 }).catch(function() {});
             } else {
@@ -2305,18 +2349,32 @@
         }
 
         async function apiCall(action, data) {
-            var body = Object.assign({ action: action }, data);
-            var response = await fetch(API_URL, {
-                method: 'POST',
-                headers: { 'Content-Type': 'text/plain' },
-                body: JSON.stringify(body)
-            });
-            return await response.json();
+            if (!authState.user) throw new Error('請先登入');
+            var send = async function(forceRefresh) {
+                var token = await authState.user.getIdToken(forceRefresh);
+                var response = await fetch(API_URL, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'text/plain' },
+                    body: JSON.stringify(Object.assign({ action: action, idToken: token }, data))
+                });
+                return await response.json();
+            };
+            var result = await send(false);
+            if (result.code === 'expired') result = await send(true);   // 憑證剛好過期 → 換新的再送一次
+            if (result.code === 'denied') {
+                clearLocalCards();
+                showGate('這個帳號（' + authState.user.email + '）沒有使用權限。請改用公司帳號，或請管理者把你的 email 加進名單。', '換帳號登入');
+            } else if (result.code === 'login' || result.code === 'expired') {
+                showGate('登入已過期，請重新登入。', '用 Google 帳號登入');
+            }
+            return result;
         }
 
         async function apiGet() {
-            var response = await fetch(API_URL);
-            return await response.json();
+            var result = await apiCall('list', {});
+            // 後端還沒更新到登入版時的過渡：沿用舊的讀取方式（後端更新後這條路會被拒絕）
+            if (!result.success && !result.code) result = await (await fetch(API_URL)).json();
+            return result;
         }
 
         // ===== 雲端同步 =====
@@ -2868,6 +2926,35 @@
         document.getElementById('detailModal').addEventListener('click', function(e) { if (e.target === this) closeDetailModal(); });
         document.getElementById('categoryModal').addEventListener('click', function(e) { if (e.target === this) closeCategoryModal(); });
         document.getElementById('shareModal').addEventListener('click', function(e) { if (e.target === this) closeShareModal(); });
+    </script>
+
+    <!-- 登入畫面 -->
+    <div id="loginGate" style="position:fixed;inset:0;z-index:99999;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:32px;background:#f4f1e8;color:#29251a;text-align:center;">
+        <div class="logo-icon">名</div>
+        <h2 style="font-size:20px;margin:0;">名片管理中心</h2>
+        <p id="gateMsg" style="max-width:340px;line-height:1.7;margin:0;color:#5f5a4c;">確認登入狀態…</p>
+        <button id="gateBtn" class="btn btn-primary" style="display:none;font-size:15px;padding:12px 20px;" onclick="authLogin()"></button>
+    </div>
+    <script type="module">
+        // 與 ConstructionQA 各 App 共用同一個 Firebase 專案；同網址底下登入一次就通用
+        try {
+            const { initializeApp } = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-app.js');
+            const { getAuth, GoogleAuthProvider, signInWithPopup, signOut, onAuthStateChanged } = await import('https://www.gstatic.com/firebasejs/10.12.2/firebase-auth.js');
+            const auth = getAuth(initializeApp({
+                apiKey: 'AIzaSyB0QCgPSHS8AvApid0qJ9V3B7L-EnJB510',
+                authDomain: 'construction-qa-01.firebaseapp.com',
+                projectId: 'construction-qa-01',
+                appId: '1:244746481042:web:3f0a697ec9acc5e7d0a54b'
+            }));
+            window.fbAuth = {
+                login: () => { const p = new GoogleAuthProvider(); p.setCustomParameters({ prompt: 'select_account' }); return signInWithPopup(auth, p); },
+                logout: () => signOut(auth)
+            };
+            onAuthStateChanged(auth, u => window.onAuthUser(u && !u.isAnonymous ? u : null));   // 聯絡簿的匿名身分不算登入
+        } catch (e) {
+            console.error(e);
+            window.showGate('登入元件載入失敗，請檢查網路後重新整理。', '');
+        }
     </script>
 </body>
 </html>
